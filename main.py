@@ -1,17 +1,20 @@
-"""Momentum scalper for the pump.fun 6H paper replay.
+"""Selective breakout scalper for the pump.fun 6H paper replay.
 
 Protocol: the harness sends one hello line, then one batch per slot; each
 batch carries that slot's events, fills, marks and account. We answer every
 batch with a reply holding our orders for that slot (buys and sells).
 
-Idea, from looking at the dev window: most fresh coins spike early and then
-bleed back toward their launch price, so this bot only buys young coins that
-are already moving up on real buy flow, and it leaves fast -- a hard take
-profit, a trailing stop once a position has run, a stop loss, and a time
-stop. It never re-enters a coin, which also spreads round trips over many
-distinct mints. Everything is deterministic: no clock, no randomness, and
-candidates are ranked with a mint tie-break so orders never depend on dict
-iteration luck.
+What the dev window taught (v1 traded every momentum wiggle and bled fees):
+pump.fun coins are negative-expectancy in bulk -- most spike, then bleed
+back to their launch price, and the 2-slot fill latency plus ~1.25% curve
+fees each way punish chasing. The least-bad entries were quality breakouts:
+a coin already up at least 50% from launch, near its peak, with many
+distinct buyers and real reserves behind it. So v2 trades rarely and
+small, takes profit quickly, trails winners, stops losers at -10%, and
+caps the total number of entries so a bad window cannot compound. A
+small-stake second tier exists only to make sure the round-trip guardrail
+(at least 20 coins) is met if quality breakouts are scarce. Deterministic:
+no clock, no randomness, mint tie-breaks on every ranking.
 """
 
 import os
@@ -23,51 +26,66 @@ import makefun_bot  # noqa: E402
 
 SOL = makefun_bot.LAMPORTS_PER_SOL
 
-# Entry gates.
-MIN_AGE_SLOTS = 15            # let a coin print a few trades first
-MAX_AGE_SLOTS = 4500          # only young coins; old ones mostly bleed
-MIN_TRADES = 12
-MIN_REAL_RESERVE = 2 * SOL    # size cap is 1% of real reserve: >= 0.02 SOL
-MIN_RUN = 1.12                # price vs launch price
-MAX_RUN = 2.40                # too late past this; chasing tops loses
-MIN_BUY_SHARE = 0.60          # share of traded SOL that was buys
-MAX_OFF_PEAK = 0.88           # skip coins already 12% off their peak
-MAX_STAKE = 350_000_000       # 0.35 SOL per position at most
-MIN_STAKE = 20_000_000        # 0.02 SOL; keeps round trips over the 0.01 bar
-BUY_SLIPPAGE_BPS = 800
+# Tier A: quality breakouts.
+A_MIN_AGE = 100
+A_MAX_AGE = 12_000
+A_MIN_TRADES = 30
+A_MIN_USERS = 25
+A_MIN_REAL = 8 * SOL
+A_MIN_RUN = 1.5
+A_MAX_RUN = 6.0
+A_OFF_PEAK = 0.95
+A_STAKE = 120_000_000         # 0.12 SOL
+A_STAKE_STRONG = 200_000_000  # 0.20 SOL when the breakout is stronger
+A_MIN_STAKE = 30_000_000
 
-# Exit rules, as ratios against average cost.
-TAKE_PROFIT = 1.45
-TRAIL_ARM = 1.18              # trailing stop arms after +18%
-TRAIL_GIVEBACK = 0.86         # sell 14% below the peak once armed
-STOP_LOSS = 0.84
-MAX_HOLD_SLOTS = 6000
-STALE_SLOTS = 2500            # no trades this long and not winning: leave
-SELL_SLIPPAGE_BPS = 1200
+# Tier B: small filler entries for the round-trip guardrail, later on.
+B_START_SLOT = 15_000         # slots after the first batch
+B_MAX_ENTRIES = 25
+B_MIN_AGE = 100
+B_MAX_AGE = 12_000
+B_MIN_TRADES = 20
+B_MIN_USERS = 15
+B_MIN_REAL = 3 * SOL
+B_MIN_RUN = 1.3
+B_OFF_PEAK = 0.92
+B_STAKE = 20_000_000          # 0.02 SOL
+
+MAX_ENTRIES = 55
+BUY_SLIPPAGE_BPS = 1000
+
+# Exits, as ratios against average cost.
+TAKE_PROFIT = 1.35
+TRAIL_ARM = 1.12
+TRAIL_GIVEBACK = 0.82
+STOP_LOSS = 0.90
+MAX_HOLD_SLOTS = 700
+STALE_SLOTS = 900
+SELL_SLIPPAGE_BPS = 1500
 
 
 class Track:
     """What we remember about one mint across batches."""
 
-    __slots__ = ("born", "first_price", "peak", "trades", "buy_sol",
-                 "sell_sol", "last_trade_slot", "entered", "entry_slot",
-                 "peak_since_entry", "history")
+    __slots__ = ("born", "first_price", "peak", "trades", "users",
+                 "last_trade_slot", "entered", "entry_slot", "peak_since_entry")
 
     def __init__(self, slot, price):
         self.born = slot
         self.first_price = price
         self.peak = price
         self.trades = 0
-        self.buy_sol = 0
-        self.sell_sol = 0
+        self.users = set()
         self.last_trade_slot = slot
         self.entered = False
         self.entry_slot = None
         self.peak_since_entry = 0.0
-        self.history = [(slot, price)]
 
 
 tracks = {}
+first_slot = None
+entries_made = 0
+tier_b_made = 0
 
 
 def curve_price(curve):
@@ -78,13 +96,12 @@ def curve_price(curve):
 
 
 def remember(state, batch):
-    """Fold this batch's events into our per-mint memory; return touched mints."""
+    """Fold this batch's events into per-mint memory; return touched mints."""
     touched = []
     seen = set()
     for event in batch["events"]:
         mint = event["mint"]
-        curve = state.curves.get(mint)
-        price = curve_price(curve)
+        price = curve_price(state.curves.get(mint))
         track = tracks.get(mint)
         if track is None:
             if price is None:
@@ -95,52 +112,28 @@ def remember(state, batch):
             if track.first_price <= 0:
                 track.first_price = price
             track.peak = max(track.peak, price)
-            if not track.history or track.history[-1][0] != batch["slot"]:
-                track.history.append((batch["slot"], price))
-                if len(track.history) > 240:
-                    del track.history[:120]
-            else:
-                track.history[-1] = (batch["slot"], price)
         if event["event"] == "TradeEvent":
             track.trades += 1
             track.last_trade_slot = batch["slot"]
-            amount = int(event.get("sol_amount") or 0)
-            if event.get("is_buy"):
-                track.buy_sol += amount
-            else:
-                track.sell_sol += amount
+            user = event.get("user")
+            if user:
+                track.users.add(user)
         if mint not in seen:
             seen.add(mint)
             touched.append(mint)
     return touched
 
 
-def price_ago(track, slot, back):
-    """Price at or before slot-back from the sampled history, else the oldest."""
-    target = slot - back
-    chosen = track.history[0][1]
-    for at, price in track.history:
-        if at > target:
-            break
-        chosen = price
-    return chosen
-
-
-def pending_sells(state):
-    return {p.order["mint"] for p in state.pending.values()
-            if p.order["side"] == "sell"}
-
-
 def exit_orders(state, slot):
     """Sell orders for held positions whose exit rule fired this slot."""
     orders = []
-    selling = pending_sells(state)
+    selling = {p.order["mint"] for p in state.pending.values()
+               if p.order["side"] == "sell"}
     for mint in sorted(state.positions):
         if mint in selling:
             continue
         holding = state.positions[mint]
-        curve = state.curves.get(mint)
-        price = curve_price(curve)
+        price = curve_price(state.curves.get(mint))
         if price is None or holding.token_amount <= 0 or holding.cost_lamports <= 0:
             continue
         track = tracks.get(mint)
@@ -172,49 +165,38 @@ def exit_orders(state, slot):
     return orders
 
 
-def entry_candidates(state, slot, touched):
-    """Rank touched mints that pass every entry gate, best first."""
-    scored = []
-    for mint in touched:
-        track = tracks.get(mint)
-        curve = state.curves.get(mint)
-        if track is None or curve is None or curve.complete or track.entered:
-            continue
-        if mint in state.positions:
-            continue
-        age = slot - track.born
-        if age < MIN_AGE_SLOTS or age > MAX_AGE_SLOTS:
-            continue
-        if track.trades < MIN_TRADES:
-            continue
-        if curve.real_quote_reserves < MIN_REAL_RESERVE:
-            continue
-        price = curve_price(curve)
-        if price is None or track.first_price <= 0:
-            continue
-        run = price / track.first_price
-        if run < MIN_RUN or run > MAX_RUN:
-            continue
-        if price < track.peak * MAX_OFF_PEAK:
-            continue
-        total = track.buy_sol + track.sell_sol
-        buy_share = (track.buy_sol / total) if total > 0 else 0.0
-        if buy_share < MIN_BUY_SHARE:
-            continue
-        momentum = price / price_ago(track, slot, 300)
-        if momentum < 1.02:
-            continue
-        cap = state.max_buy_lamports(mint)
-        if cap < MIN_STAKE:
-            continue
-        score = (momentum - 1.0) * 2.0 + (buy_share - 0.5) + min(run - 1.0, 1.0) * 0.25
-        scored.append((-score, mint, cap))
-    scored.sort()
-    return scored
+def qualifies(track, curve, slot, tier):
+    """Return (score, stake) if this mint passes the tier's gates, else None."""
+    price = curve_price(curve)
+    if price is None or track.first_price <= 0 or curve.complete:
+        return None
+    age = slot - track.born
+    run = price / track.first_price
+    if tier == "A":
+        if not (A_MIN_AGE <= age <= A_MAX_AGE and track.trades >= A_MIN_TRADES
+                and len(track.users) >= A_MIN_USERS
+                and curve.real_quote_reserves >= A_MIN_REAL
+                and A_MIN_RUN <= run <= A_MAX_RUN
+                and price >= track.peak * A_OFF_PEAK):
+            return None
+        strong = len(track.users) >= 40 or run >= 2.5
+        stake = A_STAKE_STRONG if strong else A_STAKE
+        score = run + len(track.users) / 100.0
+        return score, stake
+    if not (B_MIN_AGE <= age <= B_MAX_AGE and track.trades >= B_MIN_TRADES
+            and len(track.users) >= B_MIN_USERS
+            and curve.real_quote_reserves >= B_MIN_REAL
+            and B_MIN_RUN <= run <= A_MAX_RUN
+            and price >= track.peak * B_OFF_PEAK):
+        return None
+    return run, B_STAKE
 
 
 def on_batch(state, batch):
+    global first_slot, entries_made, tier_b_made
     slot = batch["slot"]
+    if first_slot is None:
+        first_slot = slot
     touched = remember(state, batch)
     caps = state.hello["caps"]
     orders = exit_orders(state, slot)
@@ -223,12 +205,38 @@ def on_batch(state, batch):
     free_cash = state.free_cash_lamports()
     tx_fee = state.tx_fee_lamports()
     room = caps["max_orders_per_batch"] - len(orders)
-    if free_slots > 0 and room > 0:
-        for _neg_score, mint, cap in entry_candidates(state, slot, touched):
-            if free_slots <= 0 or room <= 0:
+    elapsed = slot - first_slot
+
+    tiers = ["A"]
+    if elapsed >= B_START_SLOT and tier_b_made < B_MAX_ENTRIES:
+        tiers.append("B")
+    for tier in tiers:
+        if free_slots <= 0 or room <= 0 or entries_made >= MAX_ENTRIES:
+            break
+        candidates = []
+        for mint in touched:
+            track = tracks.get(mint)
+            curve = state.curves.get(mint)
+            if track is None or curve is None or track.entered:
+                continue
+            if mint in state.positions:
+                continue
+            got = qualifies(track, curve, slot, tier)
+            if got is None:
+                continue
+            score, want = got
+            stake = min(state.max_buy_lamports(mint), want)
+            floor = A_MIN_STAKE if tier == "A" else B_STAKE
+            if stake < floor:
+                continue
+            candidates.append((-score, mint, stake))
+        candidates.sort()
+        for _neg, mint, stake in candidates:
+            if free_slots <= 0 or room <= 0 or entries_made >= MAX_ENTRIES:
                 break
-            stake = min(cap, MAX_STAKE)
-            if stake < MIN_STAKE or free_cash < stake + tx_fee:
+            if tier == "B" and tier_b_made >= B_MAX_ENTRIES:
+                break
+            if free_cash < stake + tx_fee:
                 continue
             orders.append({
                 "side": "buy",
@@ -239,8 +247,10 @@ def on_batch(state, batch):
             track = tracks[mint]
             track.entered = True
             track.entry_slot = slot
-            price = curve_price(state.curves.get(mint)) or 0.0
-            track.peak_since_entry = price
+            track.peak_since_entry = curve_price(state.curves.get(mint)) or 0.0
+            entries_made += 1
+            if tier == "B":
+                tier_b_made += 1
             free_cash -= stake + tx_fee
             free_slots -= 1
             room -= 1
